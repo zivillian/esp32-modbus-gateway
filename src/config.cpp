@@ -1,5 +1,20 @@
 #include "config.h"
 
+#ifdef ARDUINO_WT32_ETH01
+NetworkConfig Config::getNetworkConfig() const {
+    NetworkConfig network;
+    if (_prefs->getBytesLength("network") == sizeof(network) &&
+        _prefs->getBytes("network", &network, sizeof(network)) == sizeof(network)) {
+        return network;
+    }
+    return NetworkConfig();
+}
+
+bool Config::saveNetworkConfig(const NetworkConfig &network) {
+    return _prefs->putBytes("network", &network, sizeof(network)) == sizeof(network);
+}
+#endif
+
 Config::Config()
     :_prefs(NULL)
     ,_tcpPort(502)
@@ -96,11 +111,23 @@ void Config::setModbusStopBits(uint8_t value){
     _prefs->putULong("modbusConfig", _modbusConfig);
 }
 
+#ifdef ARDUINO_WT32_ETH01
+static bool isSupportedRtsPin(long pin) {
+    return pin == -1 || pin == 4 || pin == 14 || pin == 32 || pin == 33;
+}
+#endif
+
 int8_t Config::getModbusRtsPin(){
+#ifdef ARDUINO_WT32_ETH01
+    if (!isSupportedRtsPin(_modbusRtsPin)) return -1;
+#endif
     return _modbusRtsPin;
 }
 
-void Config::setModbusRtsPin(int8_t value){
+void Config::setModbusRtsPin(long value){
+#ifdef ARDUINO_WT32_ETH01
+    if (!isSupportedRtsPin(value)) return;
+#endif
     if (_modbusRtsPin == value) return;
     _modbusRtsPin = value;
     _prefs->putChar("modbusRtsPin", _modbusRtsPin);

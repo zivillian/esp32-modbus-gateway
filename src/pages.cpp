@@ -1,10 +1,55 @@
 #include "pages.h"
+#ifdef ARDUINO_WT32_ETH01
+#include <ETH.h>
+#include <lwip/inet.h>
+#endif
 #define ETAG "\"" __DATE__ "" __TIME__ "\""
 #define ADMIN_WEB_PASS  \
         if ((!config->getWebPassword().equals("")) && (!request->authenticate("admin", config->getWebPassword().c_str()))) \
             return request->requestAuthentication();
 #define WEB_PASS_PLACEHOLDER "****"
 
+#ifdef ARDUINO_WT32_ETH01
+static void sendIpField(AsyncResponseStream *response, const char *name, const char *label, uint32_t address) {
+  const String value = address ? IPAddress(address).toString() : String();
+  response->printf("<tr><td><label for=\"%s\">%s</label></td>"
+                   "<td><input id=\"%s\" name=\"%s\" inputmode=\"decimal\" maxlength=\"15\" value=\"%s\"></td></tr>",
+                   name, label, name, name, value.c_str());
+}
+
+static bool readIpField(AsyncWebServerRequest *request, const char *name, uint32_t &address, bool optional = false) {
+  const auto *param = request->getParam(name, true);
+  String value = param ? param->value() : String();
+  value.trim();
+  IPAddress ip;
+  if (!(optional && value.isEmpty()) && (!ip.fromString(value.c_str()) || ip.toString() != value)) {
+    return false;
+  }
+  address = static_cast<uint32_t>(ip);
+  return true;
+}
+
+static bool isUnicast(uint32_t address) {
+  const IPAddress ip(address);
+  return ip[0] > 0 && ip[0] != 127 && ip[0] < 224;
+}
+
+static bool isUsableHost(uint32_t address, uint32_t subnet) {
+  const uint32_t hostMask = ~subnet;
+  const uint32_t host = address & hostMask;
+  return isUnicast(address) && (ntohl(hostMask) <= 1 || (host && host != hostMask));
+}
+
+static bool isValidStaticIp(const NetworkConfig &network) {
+  const uint32_t hostMask = ~ntohl(network.subnet);
+  const bool validSubnet = network.subnet && !(hostMask & (hostMask + 1));
+  const bool validGateway = !network.gateway ||
+      (isUsableHost(network.gateway, network.subnet) && network.gateway != network.address &&
+       (network.gateway & network.subnet) == (network.address & network.subnet));
+  return validSubnet && isUsableHost(network.address, network.subnet) &&
+      validGateway && (!network.dns || isUnicast(network.dns));
+}
+#endif
 
 void setupPages(AsyncWebServer *server, ModbusClientRTU *rtu, ModbusBridgeWiFi *bridge, Config *config, WiFiManager *wm){
   server->on("/", HTTP_GET, [config](AsyncWebServerRequest *request){
@@ -16,6 +61,9 @@ void setupPages(AsyncWebServer *server, ModbusClientRTU *rtu, ModbusBridgeWiFi *
     sendResponseHeader(response, "Main");
     sendButton(response, "Status", "status");
     sendButton(response, "Config", "config");
+#ifdef ARDUINO_WT32_ETH01
+    sendButton(response, "Network", "network");
+#endif
     sendButton(response, "Debug", "debug");
     sendButton(response, "Firmware update", "update");
     sendButton(response, "WiFi reset", "wifi", "r");
@@ -34,11 +82,26 @@ void setupPages(AsyncWebServer *server, ModbusClientRTU *rtu, ModbusBridgeWiFi *
 
     // show ESP infos...
     sendTableRow(response, "ESP Uptime (sec)", esp_timer_get_time() / 1000000);
+    const IPAddress wifiIp = WiFi.localIP();
+    const bool wifiReady = WiFi.status() == WL_CONNECTED && wifiIp != IPAddress();
+#ifdef ARDUINO_WT32_ETH01
+    const IPAddress ethernetIp = ETH.localIP();
+    const bool ethernetReady = ETH.linkUp() && ethernetIp != IPAddress();
+    sendTableRow(response, "Active connection", String(ethernetReady ? "Ethernet" : wifiReady ? "WiFi" : "Disconnected"));
+    sendTableRow(response, "Active IPv4", (ethernetReady ? ethernetIp : wifiIp).toString());
+#else
+    sendTableRow(response, "Active connection", String(wifiReady ? "WiFi" : "Disconnected"));
+#endif
     sendTableRow(response, "ESP SSID", WiFi.SSID());
     sendTableRow(response, "ESP RSSI", WiFi.RSSI());
     sendTableRow(response, "ESP WiFi Quality", WiFiQuality(WiFi.RSSI()));
     sendTableRow(response, "ESP MAC", WiFi.macAddress());
-    sendTableRow(response, "ESP IP",  WiFi.localIP().toString() );
+    sendTableRow(response, "ESP IP", wifiIp.toString());
+#ifdef ARDUINO_WT32_ETH01
+    sendTableRow(response, "Ethernet link", String(ETH.linkUp() ? "Up" : "Down"));
+    sendTableRow(response, "Ethernet MAC", ETH.macAddress());
+    sendTableRow(response, "Ethernet IP", ethernetIp.toString());
+#endif
 
     sendTableRow(response, "RTU Messages", rtu->getMessageCount());
     sendTableRow(response, "RTU Pending Messages", rtu->pendingRequests());
@@ -53,6 +116,76 @@ void setupPages(AsyncWebServer *server, ModbusClientRTU *rtu, ModbusBridgeWiFi *
     sendResponseTrailer(response);
     request->send(response);
   });
+#ifdef ARDUINO_WT32_ETH01
+  server->on("/network", HTTP_GET, [config](AsyncWebServerRequest *request){
+    ADMIN_WEB_PASS;
+
+    const auto network = config->getNetworkConfig();
+    auto *response = request->beginResponseStream("text/html");
+    sendResponseHeader(response, "Network");
+    response->print("<form method=\"post\"><table>");
+    response->printf("<tr><td><label for=\"mode\">Connection mode</label></td><td>"
+                     "<select id=\"mode\" name=\"mode\">"
+                     "<option value=\"auto\"%s>Prefer Ethernet, fall back to WiFi</option>"
+                     "<option value=\"eth\"%s>Ethernet only</option>"
+                     "<option value=\"wifi\"%s>WiFi only</option></select></td></tr>",
+                     network.mode == NetworkMode::Automatic ? " selected" : "",
+                     network.mode == NetworkMode::EthernetOnly ? " selected" : "",
+                     network.mode == NetworkMode::WiFiOnly ? " selected" : "");
+    response->printf("<tr><td><label for=\"ipmode\">Ethernet addressing</label></td><td>"
+                     "<select id=\"ipmode\" name=\"ipmode\">"
+                     "<option value=\"dhcp\"%s>DHCP</option>"
+                     "<option value=\"static\"%s>Static IPv4</option></select></td></tr>",
+                     network.useStaticIp ? "" : " selected", network.useStaticIp ? " selected" : "");
+    sendIpField(response, "ip", "Ethernet IPv4", network.address);
+    sendIpField(response, "subnet", "Subnet mask", network.subnet);
+    sendIpField(response, "gateway", "Gateway (optional)", network.gateway);
+    sendIpField(response, "dns", "DNS server (optional)", network.dns);
+    response->print("</table><p>The IPv4 fields apply to static Ethernet addressing. "
+                    "Changes take effect after reboot. Use the new IP address to reopen the gateway.</p>"
+                    "<button>Save</button></form><p></p>");
+    sendButton(response, "Back", "/");
+    sendResponseTrailer(response);
+    request->send(response);
+  });
+  server->on("/network", HTTP_POST, [config](AsyncWebServerRequest *request){
+    ADMIN_WEB_PASS;
+
+    const auto *mode = request->getParam("mode", true);
+    const auto *ipMode = request->getParam("ipmode", true);
+    if (!mode || !ipMode || (ipMode->value() != "dhcp" && ipMode->value() != "static")) {
+      return request->send(400, "text/plain", "Select a connection mode and an Ethernet addressing mode.");
+    }
+
+    auto network = config->getNetworkConfig();
+    if (mode->value() == "auto") network.mode = NetworkMode::Automatic;
+    else if (mode->value() == "eth") network.mode = NetworkMode::EthernetOnly;
+    else if (mode->value() == "wifi") network.mode = NetworkMode::WiFiOnly;
+    else return request->send(400, "text/plain", "Invalid connection mode.");
+
+    network.useStaticIp = ipMode->value() == "static";
+    if (network.useStaticIp &&
+        (!readIpField(request, "ip", network.address) ||
+         !readIpField(request, "subnet", network.subnet) ||
+         !readIpField(request, "gateway", network.gateway, true) ||
+         !readIpField(request, "dns", network.dns, true) ||
+         !isValidStaticIp(network))) {
+      return request->send(400, "text/plain", "Enter a valid Ethernet IPv4 address and subnet mask. "
+                           "If set, the gateway must be a different address in the same subnet.");
+    }
+    if (!config->saveNetworkConfig(network)) {
+      return request->send(500, "text/plain", "Could not save network settings.");
+    }
+
+    auto *response = request->beginResponseStream("text/html");
+    sendResponseHeader(response, "Network settings saved");
+    response->print("<p>Reboot the gateway to apply the new settings.</p>");
+    sendButton(response, "Reboot", "/reboot");
+    sendButton(response, "Back", "/network");
+    sendResponseTrailer(response);
+    request->send(response);
+  });
+#endif
   server->on("/reboot", HTTP_GET, [config](AsyncWebServerRequest *request){
     
     ADMIN_WEB_PASS;
@@ -153,8 +286,11 @@ void setupPages(AsyncWebServer *server, ModbusClientRTU *rtu, ModbusBridgeWiFi *
     response->printf("<select id=\"mr\" name=\"mr\" data-value=\"%d\">", config->getModbusRtsPin());
     response->print("<option value=\"-1\">Auto</option>"
               "<option value=\"4\">D4</option>"
+#ifndef ARDUINO_WT32_ETH01
               "<option value=\"13\">D13</option>"
+#endif
               "<option value=\"14\">D14</option>"
+#ifndef ARDUINO_WT32_ETH01
               "<option value=\"18\">D18</option>"
               "<option value=\"19\">D19</option>"
               "<option value=\"21\">D21</option>"
@@ -163,6 +299,7 @@ void setupPages(AsyncWebServer *server, ModbusClientRTU *rtu, ModbusBridgeWiFi *
               "<option value=\"25\">D25</option>"
               "<option value=\"26\">D26</option>"
               "<option value=\"27\">D27</option>"
+#endif
               "<option value=\"32\">D32</option>"
               "<option value=\"33\">D33</option>"
             "</select>"
