@@ -6,6 +6,19 @@
     #define modbusSerial Serial2
     #define DEBUG
 
+    #ifdef ARDUINO_WT32_ETH01
+    enum class NetworkMode : uint32_t { Automatic, EthernetOnly, WiFiOnly };
+
+    struct NetworkConfig {
+        NetworkMode mode = NetworkMode::Automatic;
+        uint32_t useStaticIp = 0;
+        uint32_t address = 0;
+        uint32_t subnet = 0;
+        uint32_t gateway = 0;
+        uint32_t dns = 0;
+    };
+    #endif
+
     class Config{
         private:
             Preferences *_prefs;
@@ -34,7 +47,7 @@
             uint8_t getModbusStopBits();
             void setModbusStopBits(uint8_t value);
             int8_t getModbusRtsPin();
-            void setModbusRtsPin(int8_t value);
+            void setModbusRtsPin(long value);
             uint32_t getSerialConfig();
             unsigned long getSerialBaudRate();
             void setSerialBaudRate(unsigned long value);
@@ -46,6 +59,10 @@
             void setSerialStopBits(uint8_t value);
             String getWebPassword();
             void setWebPassword(String value);
+            #ifdef ARDUINO_WT32_ETH01
+            NetworkConfig getNetworkConfig() const;
+            bool saveNetworkConfig(const NetworkConfig &network);
+            #endif
     };
     #ifdef DEBUG
     #define dbg(x...) debugSerial.print(x);
