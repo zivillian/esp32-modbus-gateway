@@ -51,7 +51,7 @@ static bool isValidStaticIp(const NetworkConfig &network) {
 }
 #endif
 
-void setupPages(AsyncWebServer *server, ModbusClientRTU *rtu, ModbusBridgeWiFi *bridge, Config *config, WiFiManager *wm){
+void setupPages(AsyncWebServer *server, ModbusClientRTU *rtu, GatewayModbusBridge *bridge, Config *config, WiFiManager *wm){
   server->on("/", HTTP_GET, [config](AsyncWebServerRequest *request){
     
     ADMIN_WEB_PASS;

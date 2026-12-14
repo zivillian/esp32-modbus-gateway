@@ -7,24 +7,38 @@
 #include <ESPAsyncWebServer.h>
 #include <Preferences.h>
 #include <Logging.h>
-#include <ModbusBridgeWiFi.h>
 #include <ModbusClientRTU.h>
 #include "config.h"
+#include "modbusbridge.h"
 #include "pages.h"
 
+#ifdef ARDUINO_WT32_ETH01
+#include <lwip/tcp.h>
+
+class GatewayWebServer : public AsyncWebServer {
+public:
+  using AsyncWebServer::AsyncWebServer;
+  bool isListening() const { return _server.status() == LISTEN; }
+};
+
+GatewayWebServer webServer(80);
+#else
 AsyncWebServer webServer(80);
+#endif
 Config config;
 Preferences prefs;
 ModbusClientRTU *MBclient;
-ModbusBridgeWiFi MBbridge;
+GatewayModbusBridge MBbridge;
 WiFiManager wm;
 
 #ifdef ARDUINO_WT32_ETH01
 static constexpr unsigned long ethernetWait = 8000;
 static constexpr unsigned long wifiWait = 15000;
 static constexpr unsigned long portalRetryInterval = 120000;
+static constexpr unsigned long webRetryInterval = 1000;
 static unsigned long lastNetworkTime;
 static unsigned long portalStartTime;
+static unsigned long lastWebAttempt;
 static bool wifiFallbackStarted;
 static IPAddress activeIp;
 static NetworkMode networkMode;
@@ -40,13 +54,19 @@ static void updateNetwork() {
     lastNetworkTime = now;
     if (portalActive) {
       wm.stopConfigPortal();
-      webServer.begin();
     }
     if (ethernetReady && WiFi.getMode() != WIFI_OFF) {
       WiFi.mode(WIFI_OFF);
     }
     if (ethernetReady) {
       wifiFallbackStarted = false;
+    }
+    if (!wm.getConfigPortalActive() && !(WiFi.getMode() & WIFI_AP)) {
+      ModbusTcpListener::setEnabled(true);
+      if (!webServer.isListening() && now - lastWebAttempt >= webRetryInterval) {
+        lastWebAttempt = now;
+        webServer.begin();
+      }
     }
     const IPAddress ip = ethernetReady ? ethernetIp : WiFi.localIP();
     if (ip != activeIp) {
@@ -67,7 +87,6 @@ static void updateNetwork() {
       wm.stopConfigPortal();
     }
     if (!wm.getConfigPortalActive()) {
-      webServer.begin();
       lastNetworkTime = millis();
       wifiFallbackStarted = false;
     }
@@ -83,13 +102,14 @@ static void updateNetwork() {
     WiFi.begin();
     wifiFallbackStarted = true;
   } else if (wifiFallbackStarted && offlineTime >= ethernetGrace + wifiWait) {
+    ModbusTcpListener::setEnabled(false);
     // Both HTTP servers use port 80. Release it while the captive portal runs.
     webServer.end();
     wm.startConfigPortal();
     portalStartTime = millis();
     if (!wm.getConfigPortalActive()) {
-      webServer.begin();
       lastNetworkTime = millis();
+      wifiFallbackStarted = false;
     }
   }
 }
@@ -156,7 +176,9 @@ void setup() {
   MBbridge.start(config.getTcpPort(), 10, config.getTcpTimeout());
   dbgln("[modbus] finished");
   setupPages(&webServer, MBclient, &MBbridge, &config, &wm);
+#ifndef ARDUINO_WT32_ETH01
   webServer.begin();
+#endif
   dbgln("[setup] finished");
 }
 
